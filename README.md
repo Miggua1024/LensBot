@@ -26,7 +26,7 @@ LensBot turns natural-language or structured optical requirements into a traceab
 
 **LensBot 是面向光学镜头设计的 AI 智能体。** 输入自然语言需求或目标参数后，系统串联案例检索、初始结构选择、光学优化、指标分析与报告生成，并在本地工作台展示任务进度、智能体决策和设计结果。
 
-![LensBot workbench showing a natural-language lens-design request and its live workflow timeline](docs/assets/lensbot-workbench.png)
+![LensBot workbench showing a natural-language lens-design request and its live workflow timeline](docs/assets/lensbot-workbench-cn.png)
 
 *The workbench brings task input and live progress together. Separate Optimization, Results, Report and Config pages provide detailed traces, optical metrics, design reports and model settings.*
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from runtime.evidence import build_result_evidence
+from runtime.lens_files import latest_attempt, latest_candidate
 from runtime.result import layered_workspace_index
 from runtime.traces import load_trace_payload
 
@@ -287,41 +288,12 @@ def _file_sha256(path: Path) -> str:
 
 
 def _latest_attempt_artifact(root: Path, filename: str) -> Path:
-    attempts_root = root / "engines" / "deeplens" / "attempts"
-    candidates = [path for path in attempts_root.glob(f"attempt-*-*/{filename}") if path.is_file()]
-    if not candidates:
-        return attempts_root / filename
-    return max(candidates, key=_attempt_index)
+    # Early runs kept artifacts directly under attempts/ and candidates/.
+    return latest_attempt(root, filename) or root / "engines" / "deeplens" / "attempts" / filename
 
 
 def _latest_candidate_artifact(root: Path, filename: str) -> Path:
-    candidates_root = root / "candidates"
-    candidates = [path for path in candidates_root.glob(f"candidate-*/{filename}") if path.is_file()]
-    if not candidates:
-        return candidates_root / filename
-    return max(candidates, key=_candidate_index)
-
-
-def _attempt_index(path: Path) -> int:
-    for part in path.parts:
-        if part.startswith("attempt-"):
-            pieces = part.split("-", 2)
-            if len(pieces) >= 2:
-                try:
-                    return int(pieces[1])
-                except ValueError:
-                    return 0
-    return 0
-
-
-def _candidate_index(path: Path) -> int:
-    for part in path.parts:
-        if part.startswith("candidate-"):
-            try:
-                return int(part.split("-", 1)[1])
-            except (IndexError, ValueError):
-                return 0
-    return 0
+    return latest_candidate(root, filename) or root / "candidates" / filename
 
 
 def _attach_display_fields(

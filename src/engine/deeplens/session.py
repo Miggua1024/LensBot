@@ -17,6 +17,7 @@ from engine.deeplens.autolens_rms import (
 )
 from engine.deeplens.runtime import ensure_deeplens_import
 from runtime.artifacts import refresh_run_manifest
+from runtime.lens_files import next_index
 from runtime.result import ResultWorkspace
 from subagents.types import LensDesignParams, public_params_dict
 
@@ -380,25 +381,10 @@ class DeepLensOptimizationSession:
         self.phase = "fine_tune"
 
     def _next_attempt_index(self) -> int:
-        attempts_root = self.workspace.deeplens_dir / "attempts"
-        indices: list[int] = []
-        for path in attempts_root.glob("attempt-*"):
-            parts = path.name.split("-", 2)
-            if len(parts) >= 2:
-                try:
-                    indices.append(int(parts[1]))
-                except ValueError:
-                    pass
-        return (max(indices) + 1) if indices else 1
+        return next_index(self.workspace.deeplens_dir / "attempts", "attempt")
 
     def _next_candidate_index(self) -> int:
-        indices: list[int] = []
-        for path in self.workspace.candidates_dir.glob("candidate-*"):
-            try:
-                indices.append(int(path.name.split("-", 1)[1]))
-            except (IndexError, ValueError):
-                pass
-        return (max(indices) + 1) if indices else 1
+        return next_index(self.workspace.candidates_dir, "candidate")
 
     def _prepare_curriculum_checkpoint(self, i: int) -> None:
         total = max(1, int(self.params.curriculum.iterations))

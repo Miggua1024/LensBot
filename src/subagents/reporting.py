@@ -19,6 +19,7 @@ from agent.prompts import (
 from agent.settings import AgentInput, AgentResult
 from runtime.artifacts import refresh_run_manifest
 from runtime.evidence import build_result_evidence, compact_metric_values, compact_metrics_archive
+from runtime.lens_files import latest_attempt
 from runtime.traces import trace_row as _trace_row
 from subagents.types import LensDesignParams, public_params_dict
 
@@ -640,10 +641,7 @@ def _report_references(references: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def _report_figures(root: Path) -> dict[str, dict[str, Any]]:
-    starting_candidates = list(
-        (root / "engines" / "deeplens" / "attempts").glob("attempt-*-*/starting-point.png")
-    )
-    starting = max(starting_candidates, key=_attempt_index) if starting_candidates else None
+    starting = latest_attempt(root, "starting-point.png")
     specs = {
         "starting": (starting, "初始光学结构", "展示参考拓扑进入求解时的分组、光阑位置与多视场光线路径。"),
         "final": (root / "final" / "final.png", "最终光学结构", "展示优化后实际保留的功率分配、轴向间隔与离轴光束传播。"),
@@ -1150,23 +1148,8 @@ def _discover_starting_json(result_dir: str, design_result: dict[str, Any]) -> P
         candidate = Path(str(curriculum_json)).parent / "starting-point.json"
         if candidate.exists():
             return candidate
-    attempts_root = Path(result_dir) / "engines" / "deeplens" / "attempts"
-    candidates = [path for path in attempts_root.glob("attempt-*-*/starting-point.json") if path.is_file()]
-    if not candidates:
-        return attempts_root / "starting-point.json"
-    return max(candidates, key=_attempt_index)
-
-
-def _attempt_index(path: Path) -> int:
-    for part in path.parts:
-        if part.startswith("attempt-"):
-            pieces = part.split("-", 2)
-            if len(pieces) >= 2:
-                try:
-                    return int(pieces[1])
-                except ValueError:
-                    return 0
-    return 0
+    root = Path(result_dir)
+    return latest_attempt(root, "starting-point.json") or root / "engines" / "deeplens" / "attempts" / "starting-point.json"
 
 
 def _surface_summary(lens_json: dict[str, Any] | None) -> dict[str, Any] | None:

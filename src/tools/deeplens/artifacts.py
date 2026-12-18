@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from runtime.lens_files import latest_attempt, latest_candidate
+
 
 @dataclass(frozen=True)
 class DeepLensArtifacts:
@@ -33,11 +35,11 @@ def find_lens_artifacts(
     explicit_lens = _resolve_path(project_root, lens_json) if lens_json else None
     final_json = root / "final" / "final.json"
     final_zmx = root / "final" / "final.zmx"
-    candidate_json = _latest_candidate_artifact(root, "lens.json")
-    candidate_zmx = _candidate_sibling(candidate_json, "lens.zmx")
-    candidate_png = _candidate_sibling(candidate_json, "lens.png")
-    curriculum_candidates = _curriculum_candidates(root)
-    curriculum_json = curriculum_candidates[0] if curriculum_candidates else None
+    explicit_stage = _stage_for_lens(root, explicit_lens) if explicit_lens else None
+    candidate_json = explicit_lens if explicit_stage == "candidate" else latest_candidate(root, "lens.json")
+    candidate_zmx = candidate_json.with_name("lens.zmx") if candidate_json else None
+    candidate_png = candidate_json.with_name("lens.png") if candidate_json else None
+    curriculum_json = latest_attempt(root, "curriculum.json")
 
     has_candidate_json = bool(candidate_json and candidate_json.exists())
     has_candidate_zmx = bool(candidate_zmx and candidate_zmx.exists())
@@ -45,16 +47,9 @@ def find_lens_artifacts(
     has_final_json = final_json.exists()
     has_final_zmx = final_zmx.exists()
 
-    if explicit_lens is not None:
+    if explicit_lens is not None and explicit_stage is not None:
         analysis_lens = explicit_lens
-        stage = _stage_for_lens(root, explicit_lens)
-        if stage == "candidate":
-            candidate_json = explicit_lens
-            candidate_zmx = _candidate_sibling(candidate_json, "lens.zmx")
-            candidate_png = _candidate_sibling(candidate_json, "lens.png")
-            has_candidate_json = candidate_json.exists()
-            has_candidate_zmx = bool(candidate_zmx and candidate_zmx.exists())
-            has_candidate_png = bool(candidate_png and candidate_png.exists())
+        stage = explicit_stage
     elif has_final_json and has_final_zmx:
         analysis_lens = final_json
         stage = "final"
@@ -72,7 +67,7 @@ def find_lens_artifacts(
         result_dir=str(root),
         analysis_lens_json=str(analysis_lens),
         analysis_stage=stage,
-        has_curriculum_json=any(path.exists() for path in curriculum_candidates),
+        has_curriculum_json=curriculum_json is not None,
         has_candidate_json=has_candidate_json,
         has_candidate_zmx=has_candidate_zmx,
         has_final_json=has_final_json,
@@ -116,48 +111,6 @@ def _resolve_path(project_root: str | Path, value: str | Path | None) -> Path:
     if path.is_absolute():
         return path
     return Path(project_root) / path
-
-
-def _curriculum_candidates(result_dir: Path) -> list[Path]:
-    attempts_root = result_dir / "engines" / "deeplens" / "attempts"
-    candidates = [path for path in attempts_root.glob("attempt-*-*/curriculum.json") if path.is_file()]
-    return sorted(candidates, key=lambda path: _attempt_index(path), reverse=True)
-
-
-def _latest_candidate_artifact(result_dir: Path, filename: str) -> Path | None:
-    candidates_root = result_dir / "candidates"
-    candidates = [path for path in candidates_root.glob(f"candidate-*/{filename}") if path.is_file()]
-    if not candidates:
-        return None
-    return sorted(candidates, key=lambda path: _candidate_index(path), reverse=True)[0]
-
-
-def _candidate_sibling(candidate_json: Path | None, filename: str) -> Path | None:
-    if candidate_json is None:
-        return None
-    return candidate_json.parent / filename
-
-
-def _attempt_index(path: Path) -> int:
-    for part in path.parts:
-        if part.startswith("attempt-"):
-            pieces = part.split("-", 2)
-            if len(pieces) >= 2:
-                try:
-                    return int(pieces[1])
-                except ValueError:
-                    return 0
-    return 0
-
-
-def _candidate_index(path: Path) -> int:
-    for part in path.parts:
-        if part.startswith("candidate-"):
-            try:
-                return int(part.split("-", 1)[1])
-            except (IndexError, ValueError):
-                return 0
-    return 0
 
 
 def _stage_for_lens(result_dir: Path, lens_json: Path) -> str:

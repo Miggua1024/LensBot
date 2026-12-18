@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import os
 import threading
 import time
 import uuid
-import logging
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from shutil import copyfileobj
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -21,15 +22,27 @@ logging.getLogger("matplotlib").setLevel(logging.ERROR)
 logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 
 from agent.llm import LLM_PROVIDERS, get_runtime_llm_config
+from agent.settings import AgentResult
 from agent.workflow import LensResearchAgent
 from runtime.artifacts import build_preview_payload as build_runtime_preview_payload
 from runtime.timeline import TimelineCatalog
-from subagents.types import DEFAULT_OPTIMIZATION_MAX_TURNS, build_agent_input, load_default_params, public_params_dict
+from subagents.types import (
+    DEFAULT_OPTIMIZATION_MAX_TURNS,
+    LensDesignParams,
+    build_agent_input,
+    load_default_params,
+    public_params_dict,
+)
 
 
+WORKSPACE_ROOT = PROJECT_ROOT.parent.parent.parent
 UI_ROOT = PROJECT_ROOT / "src" / "ui"
 UI_TEMPLATE_PATH = UI_ROOT / "dashboard.html"
-UI_ASSETS_ROOT = UI_ROOT / "assets"
+STATIC_ROOTS = {
+    "/ui/": UI_ROOT,
+    "/assets/": UI_ROOT / "assets",
+    "/results/": PROJECT_ROOT / "results",
+}
 HOST = "127.0.0.1"
 PORT = 8000
 CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
@@ -86,7 +99,8 @@ def build_index_html() -> str:
     template = UI_TEMPLATE_PATH.read_text(encoding="utf-8")
     template = template.replace('/ui/dashboard.css"', f'{_ui_asset_url("dashboard.css")}"')
     template = template.replace('/ui/dashboard.js"', f'{_ui_asset_url("dashboard.js")}"')
-    return template.replace("__DEFAULTS__", json.dumps(build_defaults_payload(), ensure_ascii=False))
+    defaults = json.dumps(build_defaults_payload(), ensure_ascii=False).replace("<", r"\u003c")
+    return template.replace("__DEFAULTS__", defaults)
 
 
 def _ui_asset_url(relative_path: str) -> str:
@@ -114,8 +128,7 @@ def _display_workspace_path(path: str | None) -> str | None:
     if not path:
         return None
     try:
-        workspace_root = PROJECT_ROOT.parents[2].resolve()
-        relative_path = Path(path).resolve().relative_to(workspace_root)
+        relative_path = Path(path).resolve().relative_to(WORKSPACE_ROOT)
         return relative_path.as_posix()
     except (ValueError, OSError):
         return path
@@ -147,18 +160,8 @@ def _resolve_preview_result_dir(value: str | None) -> Path | None:
         return _result_run_root(PROJECT_ROOT / parsed.path.removeprefix("/").replace("/", os.sep))
 
     raw_path = Path(parsed.path or text)
-    candidates = [raw_path] if raw_path.is_absolute() else []
-    if not raw_path.is_absolute():
-        workspace_root = PROJECT_ROOT.parents[2].resolve()
-        candidates.extend(
-            [
-                PROJECT_ROOT / raw_path,
-                PROJECT_ROOT.parent / raw_path,
-                workspace_root / raw_path,
-            ]
-        )
-    for candidate in candidates:
-        root = _result_run_root(candidate)
+    for base in (PROJECT_ROOT, PROJECT_ROOT.parent, WORKSPACE_ROOT):
+        root = _result_run_root(base / raw_path)
         if root is not None:
             return root
     return None
@@ -167,7 +170,7 @@ def _resolve_preview_result_dir(value: str | None) -> Path | None:
 def _result_run_root(path: Path) -> Path | None:
     try:
         resolved = path.resolve()
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return None
     results_root = (PROJECT_ROOT / "results").resolve()
     try:
@@ -179,13 +182,34 @@ def _result_run_root(path: Path) -> Path | None:
     return results_root / relative.parts[0]
 
 
-def _json_response(handler: BaseHTTPRequestHandler, payload: dict[str, Any], status: int = 200) -> None:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
-    handler.wfile.write(body)
+def _resolve_static_path(base: Path, relative: str) -> Path | None:
+    """Keep each route inside its own tree, including through symlinks."""
+    try:
+        root = base.resolve()
+        path = (root / relative).resolve()
+        return path if path.is_relative_to(root) and path.is_file() else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _preview_fields(result_dir: str | None, metrics: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "result_dir": _display_workspace_path(result_dir),
+        "result_dir_url": _result_file_url(Path(result_dir)) if result_dir else None,
+        "preview": _build_preview_payload(result_dir, metrics),
+    }
+
+
+def _result_files(result: AgentResult) -> dict[str, str | None]:
+    files = {}
+    for name in (
+        "curriculum_json", "candidate_json", "candidate_zmx", "candidate_png",
+        "final_json", "final_zmx", "summary_report_file", "metrics_file", "log_file",
+    ):
+        path = getattr(result, name)
+        files[name] = _display_workspace_path(path)
+        files[name + "_url"] = _result_file_url(Path(path)) if path else None
+    return files
 
 
 def _apply_llm_config(payload: dict[str, Any]) -> None:
@@ -205,6 +229,18 @@ def _apply_llm_config(payload: dict[str, Any]) -> None:
         os.environ[env_name] = str(value)
 
 
+def _normalize_budgets(payload: dict[str, Any], defaults: LensDesignParams) -> dict[str, Any]:
+    """Prefer nested stage budgets while accepting legacy flat input fields."""
+    normalized = dict(payload)
+    for stage, prefix in (("curriculum", ""), ("fine_tune", "fine_tune_")):
+        values = dict(payload.get(stage) or {})
+        stage_defaults = getattr(defaults, stage)
+        for field_name in ("iterations", "spp", "test_per_iter"):
+            values.setdefault(field_name, payload.get(prefix + field_name, getattr(stage_defaults, field_name)))
+        normalized[stage] = {key: value for key, value in values.items() if value is not None}
+    return normalized
+
+
 def _start_run(payload: dict[str, Any]) -> str:
     run_id = uuid.uuid4().hex[:10]
     state = RunState(run_id=run_id)
@@ -215,47 +251,17 @@ def _start_run(payload: dict[str, Any]) -> str:
         started_at = time.monotonic()
         try:
             state.publish({"event": "progress", **TimelineCatalog().event("run.received").for_trace()})
-            run_payload = dict(payload)
-            _apply_llm_config(run_payload)
-            defaults = load_default_params(PROJECT_ROOT)
+            _apply_llm_config(payload)
             agent = build_agent()
-            curriculum = dict(run_payload.get("curriculum") or {})
-            curriculum.setdefault("iterations", run_payload.get("iterations", defaults.curriculum.iterations))
-            curriculum.setdefault("spp", run_payload.get("spp", defaults.curriculum.spp))
-            curriculum.setdefault("test_per_iter", run_payload.get("test_per_iter", defaults.curriculum.test_per_iter))
-            run_payload["curriculum"] = {key: value for key, value in curriculum.items() if value is not None}
-
-            fine_tune = dict(run_payload.get("fine_tune") or {})
-            fine_tune.setdefault("iterations", run_payload.get("fine_tune_iterations", defaults.fine_tune.iterations))
-            fine_tune.setdefault("spp", run_payload.get("fine_tune_spp", defaults.fine_tune.spp))
-            fine_tune.setdefault("test_per_iter", run_payload.get("fine_tune_test_per_iter", defaults.fine_tune.test_per_iter))
-            run_payload["fine_tune"] = {key: value for key, value in fine_tune.items() if value is not None}
+            run_payload = _normalize_budgets(payload, agent.default_params)
             agent_input = build_agent_input(PROJECT_ROOT, payload=run_payload)
-            _cli_task_line("\u5149\u5b66\u8bbe\u8ba1\u5e73\u53f0\u5df2\u5c31\u7eea\u3002")
-
-            def publish_artifact(result_dir: str) -> None:
-                state.publish(
-                    {
-                        "event": "artifact",
-                        "result_dir": _display_workspace_path(result_dir),
-                        "result_dir_url": _result_file_url(Path(result_dir)),
-                        "preview": _build_preview_payload(result_dir),
-                    }
-                )
-
-            def publish_references(references: list[dict[str, Any]]) -> None:
-                state.publish(
-                    {
-                        "event": "references",
-                        "references": references,
-                    }
-                )
+            _cli_task_line("光学设计平台已就绪。")
 
             result = agent.run(
                 agent_input,
                 progress_cb=lambda payload: state.publish({"event": "progress", **payload}),
-                artifact_cb=publish_artifact,
-                reference_cb=publish_references,
+                artifact_cb=lambda path: state.publish({"event": "artifact", **_preview_fields(path)}),
+                reference_cb=lambda rows: state.publish({"event": "references", "references": rows}),
                 transcript_cb=lambda row: state.publish({"event": "transcript", "transcript": row}),
             )
             state.publish(
@@ -263,28 +269,9 @@ def _start_run(payload: dict[str, Any]) -> str:
                     "event": "result",
                     "ok": result.ok,
                     "summary": result.summary,
-                    "result_dir": _display_workspace_path(result.result_dir),
-                    "result_dir_url": _result_file_url(Path(result.result_dir)) if result.result_dir else None,
-                    "curriculum_json": _display_workspace_path(result.curriculum_json),
-                    "curriculum_json_url": _result_file_url(Path(result.curriculum_json)) if result.curriculum_json else None,
-                    "candidate_json": _display_workspace_path(result.candidate_json),
-                    "candidate_json_url": _result_file_url(Path(result.candidate_json)) if result.candidate_json else None,
-                    "candidate_zmx": _display_workspace_path(result.candidate_zmx),
-                    "candidate_zmx_url": _result_file_url(Path(result.candidate_zmx)) if result.candidate_zmx else None,
-                    "candidate_png": _display_workspace_path(result.candidate_png),
-                    "candidate_png_url": _result_file_url(Path(result.candidate_png)) if result.candidate_png else None,
-                    "final_json": _display_workspace_path(result.final_json),
-                    "final_json_url": _result_file_url(Path(result.final_json)) if result.final_json else None,
-                    "final_zmx": _display_workspace_path(result.final_zmx),
-                    "final_zmx_url": _result_file_url(Path(result.final_zmx)) if result.final_zmx else None,
-                    "summary_report_file": _display_workspace_path(result.summary_report_file),
-                    "summary_report_file_url": _result_file_url(Path(result.summary_report_file)) if result.summary_report_file else None,
-                    "metrics_file": _display_workspace_path(result.metrics_file),
-                    "metrics_file_url": _result_file_url(Path(result.metrics_file)) if result.metrics_file else None,
-                    "log_file": _display_workspace_path(result.log_file),
-                    "log_file_url": _result_file_url(Path(result.log_file)) if result.log_file else None,
+                    **_preview_fields(result.result_dir, result.metrics),
+                    **_result_files(result),
                     "metrics": result.metrics,
-                    "preview": _build_preview_payload(result.result_dir, result.metrics),
                     "references": result.references,
                     "timeline": result.timeline,
                 }
@@ -309,94 +296,39 @@ def _start_run(payload: dict[str, Any]) -> str:
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "LensBotDashboard/1.0"
 
-    def do_HEAD(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path == "/":
-            html = build_index_html().encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html)))
-            self.end_headers()
-            return
-        if parsed.path == "/api/defaults":
-            body = json.dumps(build_defaults_payload(), ensure_ascii=False).encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            return
-        if parsed.path.startswith("/results/"):
-            file_path = self._resolve_result_path(parsed.path)
-            if file_path is None or not file_path.is_file():
-                self.send_response(HTTPStatus.NOT_FOUND)
-                self.end_headers()
-                return
-            self.send_response(HTTPStatus.OK)
-            mime_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-            self.send_header("Content-Type", mime_type)
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.end_headers()
-            return
-        if parsed.path.startswith("/ui/"):
-            file_path = self._resolve_ui_path(parsed.path)
-            if file_path is None or not file_path.is_file():
-                self.send_response(HTTPStatus.NOT_FOUND)
-                self.end_headers()
-                return
-            self.send_response(HTTPStatus.OK)
-            mime_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-            self.send_header("Content-Type", mime_type)
-            self.send_header("Cache-Control", "no-store, max-age=0")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.end_headers()
-            return
-        if parsed.path.startswith("/assets/"):
-            file_path = self._resolve_asset_path(parsed.path)
-            if file_path is None or not file_path.is_file():
-                self.send_response(HTTPStatus.NOT_FOUND)
-                self.end_headers()
-                return
-            self.send_response(HTTPStatus.OK)
-            mime_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-            self.send_header("Content-Type", mime_type)
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.end_headers()
-            return
-        self.send_response(HTTPStatus.NOT_FOUND)
+    def _send_bytes(self, body: bytes, content_type: str, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
         self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, payload: dict[str, Any], status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(body, "application/json; charset=utf-8", status)
+
+    def do_HEAD(self) -> None:
+        self._serve_page(urlparse(self.path).path)
+
+    def _serve_page(self, path: str) -> None:
+        if path == "/":
+            self._send_bytes(build_index_html().encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/defaults":
+            self._json(build_defaults_payload())
+        else:
+            self._serve_static(path)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path == "/":
-            html = build_index_html().encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store, max-age=0")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Content-Length", str(len(html)))
-            self.end_headers()
-            self.wfile.write(html)
-            return
-
-        if parsed.path == "/api/defaults":
-            _json_response(self, build_defaults_payload())
-            return
-
         if parsed.path == "/api/preview":
             query = parse_qs(parsed.query)
             result_dir = _resolve_preview_result_dir(query.get("result_dir", [""])[0])
             if result_dir is None:
-                _json_response(self, {"error": "\u672a\u627e\u5230\u8fd0\u884c\u9884\u89c8\u76ee\u5f55\u3002"}, status=404)
+                self._json({"error": "未找到运行预览目录。"}, status=404)
                 return
-            _json_response(
-                self,
-                {
-                    "result_dir": _display_workspace_path(str(result_dir)),
-                    "result_dir_url": _result_file_url(result_dir),
-                    "preview": _build_preview_payload(str(result_dir)),
-                },
-            )
+            self._json(_preview_fields(str(result_dir)))
             return
 
         if parsed.path == "/api/stream":
@@ -406,79 +338,66 @@ class DashboardHandler(BaseHTTPRequestHandler):
             with RUNS_LOCK:
                 state = RUNS.get(run_id)
             if state is None:
-                _json_response(self, {"error": "\u672a\u627e\u5230\u8fd0\u884c\u4efb\u52a1\u3002"}, status=404)
+                self._json({"error": "未找到运行任务。"}, status=404)
                 return
             self._stream_run(state, last_event_id=last_event_id)
             return
 
-        if parsed.path.startswith("/results/"):
-            file_path = self._resolve_result_path(parsed.path)
-            if file_path is None or not file_path.is_file():
-                _json_response(self, {"error": "\u672a\u627e\u5230\u6587\u4ef6\u3002"}, status=404)
-                return
-            mime_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", mime_type)
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.end_headers()
-            with file_path.open("rb") as handle:
-                self.wfile.write(handle.read())
+        self._serve_page(parsed.path)
+
+    def _serve_static(self, path: str) -> None:
+        for prefix, root in STATIC_ROOTS.items():
+            if path.startswith(prefix):
+                file_path = _resolve_static_path(root, path.removeprefix(prefix).strip("/"))
+                break
+        else:
+            self._json({"error": "未找到请求。"}, status=404)
             return
 
-        if parsed.path.startswith("/ui/"):
-            file_path = self._resolve_ui_path(parsed.path)
-            if file_path is None or not file_path.is_file():
-                _json_response(self, {"error": "\u672a\u627e\u5230\u6587\u4ef6\u3002"}, status=404)
-                return
-            mime_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", mime_type)
+        if file_path is None:
+            self._json({"error": "未找到文件。"}, status=404)
+            return
+
+        # ES modules require a JavaScript MIME type even on machines where
+        # the Windows registry associates .js with text/plain.
+        mime_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+        if prefix == "/ui/" and file_path.suffix == ".js":
+            mime_type = "text/javascript"
+        elif prefix == "/ui/" and file_path.suffix == ".svg":
+            mime_type = "image/svg+xml"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime_type)
+        self.send_header("Content-Length", str(file_path.stat().st_size))
+        if prefix == "/ui/":
             self.send_header("Cache-Control", "no-store, max-age=0")
             self.send_header("Pragma", "no-cache")
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.end_headers()
+        self.end_headers()
+        if self.command != "HEAD":
             with file_path.open("rb") as handle:
-                self.wfile.write(handle.read())
-            return
-
-        if parsed.path.startswith("/assets/"):
-            file_path = self._resolve_asset_path(parsed.path)
-            if file_path is None or not file_path.is_file():
-                _json_response(self, {"error": "\u672a\u627e\u5230\u6587\u4ef6\u3002"}, status=404)
-                return
-            mime_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", mime_type)
-            self.send_header("Content-Length", str(file_path.stat().st_size))
-            self.end_headers()
-            with file_path.open("rb") as handle:
-                self.wfile.write(handle.read())
-            return
-
-        _json_response(self, {"error": "\u672a\u627e\u5230\u8bf7\u6c42\u3002"}, status=404)
+                copyfileobj(handle, self.wfile)
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path != "/api/run":
-            _json_response(self, {"error": "\u672a\u627e\u5230\u8bf7\u6c42\u3002"}, status=404)
+            self._json({"error": "未找到请求。"}, status=404)
             return
 
-        content_length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(content_length)
         try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length < 0:
+                raise ValueError("negative content length")
+            raw_body = self.rfile.read(content_length)
             payload = json.loads(raw_body.decode("utf-8") or "{}")
-        except json.JSONDecodeError:
-            _json_response(self, {"error": "\u8bf7\u6c42\u6570\u636e\u4e0d\u662f\u6709\u6548 JSON\u3002"}, status=400)
+        except ValueError:
+            self._json({"error": "请求数据不是有效 JSON。"}, status=400)
             return
 
-        required = ["mode"]
-        missing = [key for key in required if key not in payload]
-        if missing:
-            _json_response(self, {"error": f"\u7f3a\u5c11\u5b57\u6bb5\uff1a{', '.join(missing)}"}, status=400)
+        if not isinstance(payload, dict) or "mode" not in payload:
+            self._json({"error": "缺少字段：mode"}, status=400)
             return
 
         run_id = _start_run(payload)
-        _json_response(self, {"run_id": run_id}, status=202)
+        self._json({"run_id": run_id}, status=202)
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -487,7 +406,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        # A stream occupies the connection through the terminal event.
+        self.send_header("Connection", "close")
         self.end_headers()
 
         try:
@@ -497,77 +417,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(b"retry: 1000\n\n")
             self.wfile.flush()
+            while True:
+                with state.condition:
+                    state.condition.wait_for(lambda: index < len(state.events) or state.done, timeout=1.0)
+                    pending = state.events[index:]
+                    done = state.done
+
+                # Never block publishers while writing to a slow client.
+                if not pending and not done:
+                    self.wfile.write(b": ping\n\n")
+                for event in pending:
+                    data = json.dumps(event, ensure_ascii=False)
+                    chunk = f"id: {event['id']}\nevent: {event['event']}\ndata: {data}\n\n"
+                    self.wfile.write(chunk.encode("utf-8"))
+                self.wfile.flush()
+                index += len(pending)
+                if done:
+                    return
         except CLIENT_DISCONNECT_ERRORS:
             return
-
-        while True:
-            with state.condition:
-                while index >= len(state.events) and not state.done:
-                    state.condition.wait(timeout=1.0)
-                    try:
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
-                    except CLIENT_DISCONNECT_ERRORS:
-                        return
-
-                pending = state.events[index:]
-                is_done = state.done and index >= len(state.events)
-
-            for event in pending:
-                event_id = int(event.get("id", index))
-                chunk = (
-                    f"id: {event_id}\n"
-                    f"event: {event['event']}\n"
-                    f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                ).encode("utf-8")
-                try:
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                except CLIENT_DISCONNECT_ERRORS:
-                    return
-            index += len(pending)
-
-            if is_done or (state.done and index >= len(state.events)):
-                return
-
-    @staticmethod
-    def _resolve_result_path(request_path: str) -> Path | None:
-        relative = request_path.removeprefix("/results/").strip("/")
-        if not relative:
-            return None
-        base = (PROJECT_ROOT / "results").resolve()
-        candidate = (base / relative).resolve()
-        try:
-            candidate.relative_to(base)
-        except ValueError:
-            return None
-        return candidate
-
-    @staticmethod
-    def _resolve_asset_path(request_path: str) -> Path | None:
-        relative = request_path.removeprefix("/assets/").strip("/")
-        if not relative:
-            return None
-        base = UI_ASSETS_ROOT.resolve()
-        candidate = (base / relative).resolve()
-        try:
-            candidate.relative_to(base)
-        except ValueError:
-            return None
-        return candidate
-
-    @staticmethod
-    def _resolve_ui_path(request_path: str) -> Path | None:
-        relative = request_path.removeprefix("/ui/").strip("/")
-        if not relative:
-            return None
-        base = UI_ROOT.resolve()
-        candidate = (base / relative).resolve()
-        try:
-            candidate.relative_to(base)
-        except ValueError:
-            return None
-        return candidate
 
 
 def run_server(host: str = HOST, port: int = PORT) -> None:
@@ -585,15 +453,14 @@ def run_server(host: str = HOST, port: int = PORT) -> None:
 
     if server is None:
         raise OSError(
-            f"\u65e0\u6cd5\u5728 {host} \u542f\u52a8 LensBot \u63a7\u5236\u53f0\u3002"
-            f"\u5df2\u5c1d\u8bd5\u7aef\u53e3 {configured_port}-{configured_port + 19}\u3002"
+            f"无法在 {host} 启动 LensBot 控制台。"
+            f"已尝试端口 {configured_port}-{configured_port + 19}。"
         )
 
-    print(f"LensBot \u63a7\u5236\u53f0\u5df2\u542f\u52a8\uff1ahttp://{host}:{bound_port}")
+    print(f"LensBot 控制台已启动：http://{host}:{bound_port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
-
